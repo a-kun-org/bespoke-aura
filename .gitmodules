@@ -1,0 +1,4 @@
+[submodule "external/BespokeSynth"]
+	path = external/BespokeSynth
+	url = https://github.com/a-kun-org/BespokeSynth.git
+	branch = main
