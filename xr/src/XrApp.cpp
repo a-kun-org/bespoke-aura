@@ -120,11 +120,19 @@ struct XrAppImpl
    XrPath mHandPaths[2]{ XR_NULL_PATH, XR_NULL_PATH };
    XrSpace mAimSpaces[2]{ XR_NULL_HANDLE, XR_NULL_HANDLE };
 
+   //XR_EXT_hand_tracking: the joints (palm, wrist) for the menu on the back of the hand
+   XrHandTrackerEXT mHandTrackers[2]{ XR_NULL_HANDLE, XR_NULL_HANDLE };
+   PFN_xrCreateHandTrackerEXT mCreateHandTracker{ nullptr };
+   PFN_xrDestroyHandTrackerEXT mDestroyHandTracker{ nullptr };
+   PFN_xrLocateHandJointsEXT mLocateHandJoints{ nullptr };
+
    PFN_xrGetOpenGLESGraphicsRequirementsKHR mGetGraphicsRequirements{ nullptr };
 
    bool CreateActions();
    bool CreateSwapchains();
+   void CreateHandTrackers();
    void UpdateInput(xr::FrameInfo& info);
+   void UpdateJoints(xr::FrameInfo& info);
 };
 
 namespace xr
@@ -295,6 +303,7 @@ namespace xr
          return false;
       if (!s.CreateActions())
          XR_LOGW("hand actions weren't set up: no hand rays"); //not fatal
+      s.CreateHandTrackers();
       return true;
    }
 
@@ -309,6 +318,12 @@ namespace xr
          if (sc.mHandle != XR_NULL_HANDLE)
             xrDestroySwapchain(sc.mHandle);
          sc.mHandle = XR_NULL_HANDLE;
+      }
+      for (auto& tracker : s.mHandTrackers)
+      {
+         if (tracker != XR_NULL_HANDLE && s.mDestroyHandTracker != nullptr)
+            s.mDestroyHandTracker(tracker);
+         tracker = XR_NULL_HANDLE;
       }
       for (auto& space : s.mAimSpaces)
       {
@@ -469,6 +484,7 @@ namespace xr
                info.mHeadRot = ToQuat(headLocation.pose.orientation);
             }
             s.UpdateInput(info);
+            s.UpdateJoints(info);
 
             prepare(info);
 
@@ -703,5 +719,68 @@ void XrAppImpl::UpdateInput(xr::FrameInfo& info)
       XrActionStateBoolean readyState{ XR_TYPE_ACTION_STATE_BOOLEAN };
       if (XR_SUCCEEDED(xrGetActionStateBoolean(mSession, &getInfo, &readyState)) && readyState.isActive)
          out.mPinchReady = readyState.currentState != XR_FALSE;
+   }
+}
+
+void XrAppImpl::CreateHandTrackers()
+{
+   if (!mHasHandTracking)
+   {
+      XR_LOGW("XR_EXT_hand_tracking is not available: no menu on the back of the hand (the bar still works)");
+      return;
+   }
+   if (XR_FAILED(xrGetInstanceProcAddr(mInstance, "xrCreateHandTrackerEXT", (PFN_xrVoidFunction*)&mCreateHandTracker)) ||
+       XR_FAILED(xrGetInstanceProcAddr(mInstance, "xrDestroyHandTrackerEXT", (PFN_xrVoidFunction*)&mDestroyHandTracker)) ||
+       XR_FAILED(xrGetInstanceProcAddr(mInstance, "xrLocateHandJointsEXT", (PFN_xrVoidFunction*)&mLocateHandJoints)))
+   {
+      XR_LOGW("the hand tracking functions couldn't be loaded: no menu on the back of the hand");
+      mCreateHandTracker = nullptr;
+      return;
+   }
+   for (int hand = 0; hand < 2; ++hand)
+   {
+      XrHandTrackerCreateInfoEXT info{ XR_TYPE_HAND_TRACKER_CREATE_INFO_EXT };
+      info.hand = hand == 0 ? XR_HAND_LEFT_EXT : XR_HAND_RIGHT_EXT;
+      info.handJointSet = XR_HAND_JOINT_SET_DEFAULT_EXT;
+      XrResult r = mCreateHandTracker(mSession, &info, &mHandTrackers[hand]);
+      if (XR_FAILED(r))
+      {
+         XR_LOGW("xrCreateHandTrackerEXT(%s) failed: %s (the hand tracking permission?)", hand == 0 ? "left" : "right", ResultName(r));
+         mHandTrackers[hand] = XR_NULL_HANDLE;
+      }
+   }
+   XR_LOGI("hand trackers: left %s, right %s", mHandTrackers[0] != XR_NULL_HANDLE ? "ok" : "none", mHandTrackers[1] != XR_NULL_HANDLE ? "ok" : "none");
+}
+
+void XrAppImpl::UpdateJoints(xr::FrameInfo& info)
+{
+   if (mLocateHandJoints == nullptr)
+      return;
+   for (int hand = 0; hand < 2; ++hand)
+   {
+      if (mHandTrackers[hand] == XR_NULL_HANDLE)
+         continue;
+      XrHandJointsLocateInfoEXT locateInfo{ XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT };
+      locateInfo.baseSpace = mBaseSpace;
+      locateInfo.time = info.mDisplayTime;
+      XrHandJointLocationEXT joints[XR_HAND_JOINT_COUNT_EXT];
+      XrHandJointLocationsEXT locations{ XR_TYPE_HAND_JOINT_LOCATIONS_EXT };
+      locations.jointCount = XR_HAND_JOINT_COUNT_EXT;
+      locations.jointLocations = joints;
+      if (XR_FAILED(mLocateHandJoints(mHandTrackers[hand], &locateInfo, &locations)) || !locations.isActive)
+         continue;
+
+      const XrHandJointLocationEXT& palm = joints[XR_HAND_JOINT_PALM_EXT];
+      const XrHandJointLocationEXT& wrist = joints[XR_HAND_JOINT_WRIST_EXT];
+      const XrSpaceLocationFlags needed = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+      xr::HandState& out = info.mHands[hand];
+      if ((palm.locationFlags & needed) == needed)
+      {
+         out.mJointsValid = true;
+         out.mPalmPos = ToVec(palm.pose.position);
+         out.mPalmRot = ToQuat(palm.pose.orientation);
+      }
+      if ((wrist.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0)
+         out.mWristPos = ToVec(wrist.pose.position);
    }
 }
