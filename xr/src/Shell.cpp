@@ -4,7 +4,10 @@
 //   message thread (JUCE)  runs the engine's Poll (loads the layout, updates the modules), starts and stops the shell
 //   audio thread           the engine's audio callback
 //   XR render thread       everything here: OpenXR, GL, nanovg (the panels), hand input. it only touches the engine
-//                          between ModularSynth::XRBeginFrame() and XREndFrame(), which hold the engine's render lock
+//                          between ModularSynth::XRBeginFrame() and XREndFrame(), which hold the engine's render lock,
+//                          with two exceptions that never wait: BespokeXR::InjectPointer() (a lock-free queue that the
+//                          message thread drains: mouse events are made there, like JUCE's, holding the render lock for
+//                          the call) and BespokeXR::HitTest() (try_lock on the render lock, "busy" is asked again next frame)
 //
 // order at startup
 //   message thread: engine set up + audio device opened -> ShellStart() -> permission request, thread started
@@ -12,20 +15,24 @@
 //              this also lets the message thread load the layout) -> session -> frames; panels appear once the layout is in
 #include <juce_events/juce_events.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <string>
 #include <thread>
 
 #include "Egl.h"
+#include "CableRenderer.h"
 #include "GlUtil.h"
 #include "JniGlue.h"
 #include "Log.h"
 #include "Overlay.h"
 #include "PanelRenderer.h"
+#include "PointerInput.h"
 #include "Wall.h"
 #include "XrApp.h"
 
@@ -37,8 +44,7 @@ namespace
    const float kPanelPixelScale = 2.0f; //texels per canvas pixel
    const float kWallHeightBelowHead = 0.15f; //h0: the wall's y = y0 line, below the eyes
    const float kRayLength = 3.0f; //m, when nothing is hit
-   const float kPinchDown = 0.8f;
-   const float kPinchUp = 0.5f;
+   const float kCursorInset = 0.004f; //m in front of the wall
 
    using Clock = std::chrono::steady_clock;
    double SecondsSince(Clock::time_point start) { return std::chrono::duration<double>(Clock::now() - start).count(); }
@@ -51,6 +57,10 @@ namespace xr
    public:
       void Start()
       {
+         mPointer.mLog = [](const std::string& text)
+         { XR_LOGI("pointer: %s", text.c_str()); };
+         mPointer.mOnEmptyPressEnd = [](const EmptyPress& press)
+         { XR_LOGI("pointer: empty-canvas press ended: held %.2f s, moved %.0f px, at canvas (%.0f, %.0f), hand %d", press.mHeldSeconds, press.mMovedPixels, press.mStartX, press.mStartY, press.mHand); };
          mThread = std::thread([this]
                                { Run(); });
       }
@@ -63,6 +73,14 @@ namespace xr
       }
 
    private:
+      //pointer input -> the engine
+      class EngineSink : public IPointerSink
+      {
+      public:
+         void Inject(const BespokeXR::PointerEvent& event) override { BespokeXR::InjectPointer(event); }
+         bool HitTest(float x, float y, BespokeXR::HitInfo& out) override { return BespokeXR::HitTest(x, y, out); }
+      };
+
       struct HandHit
       {
          bool mValid{ false };
@@ -253,44 +271,52 @@ namespace xr
 
       void UpdateHands(const FrameInfo& info)
       {
+         Clock::time_point now = Clock::now();
+         float dt = mLastHandTime.time_since_epoch().count() == 0 ? 0.0f : std::chrono::duration<float>(now - mLastHandTime).count();
+         mLastHandTime = now;
+         dt = std::clamp(dt, 0.0f, 0.1f);
+
+         HandSample samples[2];
          for (int hand = 0; hand < 2; ++hand)
          {
             const HandState& state = info.mHands[hand];
             HandHit& hit = mHits[hand];
             hit.mValid = false;
             mHandActive[hand] = state.mActive;
-            mHandPos[hand] = state.mPos;
             mHandPinch[hand] = state.mPinch;
             if (!state.mActive)
             {
-               mPinching[hand] = false;
+               mAimFilters[hand].Reset();
                continue;
             }
 
-            mHandDir[hand] = Normalize(Rotate(state.mRot, Vec3(0, 0, -1))); //aim pose points along -Z
+            //the aim pose is smoothed: a hand shakes, and the ray is a lever
+            Vec3 dir = Normalize(Rotate(state.mRot, Vec3(0, 0, -1))); //aim pose points along -Z
+            mAimFilters[hand].Filter(state.mPos, dir, dt, mHandPos[hand], mHandDir[hand]);
             if (mWallReady)
             {
                float t = 0;
-               hit.mValid = mWall.Raycast(state.mPos, mHandDir[hand], t, hit.mPoint, hit.mCanvasX, hit.mCanvasY);
+               hit.mValid = mWall.Raycast(mHandPos[hand], mHandDir[hand], t, hit.mPoint, hit.mCanvasX, hit.mCanvasY);
                hit.mDistance = t;
             }
 
-            bool wasPinching = mPinching[hand];
-            if (!wasPinching && state.mPinch > kPinchDown)
-               mPinching[hand] = true;
-            else if (wasPinching && state.mPinch < kPinchUp)
-               mPinching[hand] = false;
+            HandSample& sample = samples[hand];
+            sample.mActive = true;
+            sample.mPinch = state.mPinch;
+            sample.mReady = state.mPinchReady;
+            sample.mHit = hit.mValid;
+            sample.mCanvasX = hit.mCanvasX;
+            sample.mCanvasY = hit.mCanvasY;
+            sample.mPos = mHandPos[hand];
+         }
 
-            const char* name = hand == 0 ? "left" : "right";
-            if (mPinching[hand] && !wasPinching)
-            {
-               if (hit.mValid)
-                  XR_LOGI("pinch start %s: ray hits the wall at canvas (%.1f, %.1f), %.2f m away", name, hit.mCanvasX, hit.mCanvasY, hit.mDistance);
-               else
-                  XR_LOGI("pinch start %s: the ray doesn't hit the wall", name);
-            }
-            else if (!mPinching[hand] && wasPinching)
-               XR_LOGI("pinch end %s", name);
+         //pinch -> clicks, value drags, ...; the layout has to be in (before that there's nothing to hit)
+         if (mWallReady && BespokeXR::IsLayoutReady())
+            mPointer.Update(std::chrono::duration<double>(now.time_since_epoch()).count(), samples);
+         for (int hand = 0; hand < 2; ++hand)
+         {
+            mSamples[hand] = samples[hand];
+            mPinching[hand] = mPointer.ActiveHand() == hand && mPointer.Mode() != PointerMode::Idle;
          }
       }
 
@@ -343,6 +369,8 @@ namespace xr
             mPanels.Draw(viewProjection);
 
          mOverlay.Clear();
+         if (mWallReady)
+            mCables.Build(mOverlay, mPanels.GetCables(), mWall, view.mPos);
          for (int hand = 0; hand < 2; ++hand)
             if (mHandActive[hand])
                AddHandOverlay(hand, view.mPos);
@@ -355,17 +383,48 @@ namespace xr
 
       void AddHandOverlay(int hand, const Vec3& eyePos)
       {
-         const HandHit& hit = mHits[hand];
-         bool pinching = mPinching[hand];
-         //left cyan, right orange; white while pinched
+         CursorView cursor = mPointer.GetCursor(hand, mSamples[hand]);
+         bool pinching = mPointer.ActiveHand() == hand && mPointer.Mode() != PointerMode::Idle;
+         //left cyan, right orange; white while pressed, green for a value drag, dim amber on empty canvas
          Color base = hand == 0 ? Color{ 0.25f, 0.85f, 1.0f, 1.0f } : Color{ 1.0f, 0.65f, 0.2f, 1.0f };
-         Color color = pinching ? Color{ 1.0f, 1.0f, 1.0f, 1.0f } : base;
+         Color color = base;
+         if (cursor.mVisible)
+         {
+            switch (cursor.mStyle)
+            {
+               case CursorView::Style::Hover:
+                  break;
+               case CursorView::Style::Pressed:
+                  color = Color{ 1.0f, 1.0f, 1.0f, 1.0f };
+                  break;
+               case CursorView::Style::ValueDrag:
+                  color = Color{ 0.5f, 1.0f, 0.35f, 1.0f };
+                  break;
+               case CursorView::Style::EmptyHold:
+                  color = Color{ 1.0f, 0.8f, 0.3f, 1.0f };
+                  break;
+            }
+         }
 
          Vec3 origin = mHandPos[hand];
-         float length = hit.mValid ? hit.mDistance : kRayLength;
-         length = std::min(length, kRayLength);
-         Vec3 end = origin + mHandDir[hand] * length;
-         Vec3 mid = origin + mHandDir[hand] * (length * 0.3f);
+         Vec3 end;
+         bool hasEnd = false;
+         if (cursor.mVisible && mWallReady)
+         {
+            end = mWall.CanvasToWorld(cursor.mX, cursor.mY, kCursorInset);
+            hasEnd = true;
+         }
+         else
+            end = origin + mHandDir[hand] * kRayLength;
+         float length = Length(end - origin);
+         Vec3 rayDir = length > 1e-4f ? (end - origin) * (1.0f / length) : mHandDir[hand];
+         if (length > kRayLength)
+         {
+            length = kRayLength;
+            end = origin + rayDir * length;
+            hasEnd = false;
+         }
+         Vec3 mid = origin + rayDir * (length * 0.3f);
 
          Color c0 = color, c1 = color, c2 = color;
          c0.a = 0.0f; //fades in from the hand
@@ -374,18 +433,51 @@ namespace xr
          mOverlay.AddRibbon(origin, mid, 0.0025f, c0, c1, eyePos);
          mOverlay.AddRibbon(mid, end, 0.0025f, c1, c2, eyePos);
 
-         if (hit.mValid && hit.mDistance <= kRayLength)
+         if (hasEnd)
          {
             //the cursor lies on the wall, a little in front of it
-            Vec3 outward = Normalize(Vec3(hit.mPoint.x, 0, hit.mPoint.z));
+            Vec3 outward = Normalize(Vec3(end.x, 0, end.z));
             Vec3 up(0, 1, 0);
             Vec3 right = Normalize(Cross(up, outward)); //tangent along the wall
-            Vec3 center = hit.mPoint - outward * 0.004f;
-            float radius = pinching ? 0.007f : 0.012f;
+            float radius = 0.012f;
+            float alpha = 0.8f;
+            switch (cursor.mStyle)
+            {
+               case CursorView::Style::Hover:
+                  break;
+               case CursorView::Style::Pressed:
+                  radius = 0.007f;
+                  alpha = 1.0f;
+                  break;
+               case CursorView::Style::ValueDrag:
+                  radius = 0.016f;
+                  alpha = 1.0f;
+                  break;
+               case CursorView::Style::EmptyHold:
+                  radius = 0.014f;
+                  alpha = 0.55f;
+                  break;
+            }
             Color dot = color;
-            dot.a = pinching ? 1.0f : 0.8f;
-            mOverlay.AddRing(center, right, up, radius - 0.003f, radius, dot);
-            mOverlay.AddDisc(center, right, up, 0.0035f, dot);
+            dot.a = alpha;
+            mOverlay.AddRing(end, right, up, radius - 0.003f, radius, dot);
+            if (cursor.mStyle != CursorView::Style::EmptyHold)
+               mOverlay.AddDisc(end, right, up, 0.0035f, dot);
+
+            if (cursor.mStyle == CursorView::Style::ValueDrag)
+            {
+               //an arrow up and one down: this is moved up and down. the bar beside it shows the value
+               Vec3 above = end + up * (radius + 0.012f);
+               Vec3 below = end - up * (radius + 0.012f);
+               mOverlay.AddDisc(above, up, right * -1.0f, 0.008f, dot, 3); //triangle pointing up
+               mOverlay.AddDisc(below, up * -1.0f, right, 0.008f, dot, 3); //pointing down
+               float barHeight = 0.06f;
+               Vec3 barBottom = end + right * (radius + 0.012f) - up * (barHeight * 0.5f);
+               Color dim = dot;
+               dim.a = 0.35f;
+               mOverlay.AddRibbon(barBottom, barBottom + up * barHeight, 0.003f, dim, dim, eyePos);
+               mOverlay.AddRibbon(barBottom, barBottom + up * (barHeight * std::clamp(cursor.mValue, 0.0f, 1.0f)), 0.005f, dot, dot, eyePos);
+            }
          }
       }
 
@@ -395,7 +487,13 @@ namespace xr
 
       XrApp mXr;
       PanelRenderer mPanels;
+      CableRenderer mCables;
       Overlay mOverlay;
+      EngineSink mSink;
+      PointerInput mPointer{ mSink };
+      AimFilter mAimFilters[2];
+      HandSample mSamples[2];
+      Clock::time_point mLastHandTime{};
       PanelRenderer::Stats mStats;
       Wall mWall;
       bool mWallReady{ false };

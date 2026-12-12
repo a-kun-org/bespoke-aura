@@ -19,11 +19,14 @@ namespace xr
       float mCenterY{ 0 };
       float mHeight0{ 0 }; //h0, m
 
-      Vec3 CanvasToWorld(float x, float y) const
+      //inset: m towards the user (modals float a bit in front of the panels, cursors and cable ends in front of those).
+      //the angle is still the wall's, so the point is on the same ray from the axis
+      Vec3 CanvasToWorld(float x, float y, float inset = 0) const
       {
          float theta = (x - mCenterX) * mMetersPerPixel / mRadius;
          float h = mHeight0 - (y - mCenterY) * mMetersPerPixel;
-         return { mRadius * std::sin(theta), h, -mRadius * std::cos(theta) };
+         float r = mRadius - inset;
+         return { r * std::sin(theta), h, -r * std::cos(theta) };
       }
 
       //inverse: a point on (or near) the wall to canvas coordinates. the angle wraps once around, so the canvas covers
