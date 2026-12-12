@@ -12,9 +12,10 @@ It is a derivative of and links against the following software. Their license fi
 | Ableton Link | GPL-2.0-or-later | `external/BespokeSynth/libs/ableton-link/LICENSE.md` |
 | NanoVG | zlib | `external/BespokeSynth/libs/nanovg/LICENSE.txt` |
 | Other libraries under `external/BespokeSynth/libs/` | see each directory | `external/BespokeSynth/libs/*` |
+| Khronos OpenXR headers and loader (`org.khronos.openxr:openxr_loader_for_android` 1.1.65, from Maven Central; `libopenxr_loader.so` is packaged in the APK) | Apache-2.0 (headers dual-licensed Apache-2.0 / MIT); Apache-2.0 is compatible with GPLv3 | https://github.com/KhronosGroup/OpenXR-SDK |
 
-Components added by this repository for the XR shell will be listed here as they are introduced
-(for example the Khronos OpenXR headers/loader, Apache-2.0, which is compatible with GPLv3).
+Components added by this repository for the XR shell are listed above as they are introduced (so far the Khronos
+OpenXR headers/loader). The XR shell's own sources (`xr/`) are GPL-3.0-or-later like the rest of this repository.
 
 Only the libraries actually linked into the Android build matter for the shipped APK. Python scripting
 (pybind11) and plugin hosting are disabled on Android by upstream.
