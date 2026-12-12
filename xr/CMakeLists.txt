@@ -13,6 +13,8 @@ target_sources(BespokeSynth PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}/src/PanelRenderer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/PointerInput.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/Shell.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/UiLayer.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/UiRenderer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/XrApp.cpp
     )
 

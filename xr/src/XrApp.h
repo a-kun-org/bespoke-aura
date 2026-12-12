@@ -21,6 +21,12 @@ namespace xr
       Quat mRot;
       float mPinch{ 0 }; //0 open .. 1 fully pinched
       bool mPinchReady{ false };
+      //XR_EXT_hand_tracking, if the runtime has it: the joints, in the base reference space. the joint's +Y points out of the
+      //back of the hand (the palm faces -Y), -Z along the fingers
+      bool mJointsValid{ false };
+      Vec3 mPalmPos;
+      Quat mPalmRot;
+      Vec3 mWristPos;
    };
 
    struct FrameInfo
