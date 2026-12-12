@@ -47,8 +47,9 @@ jobs:
 
       - name: Install Android SDK components
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platforms;${ANDROID_PLATFORM}" "ndk;${ANDROID_NDK}" "cmake;${ANDROID_CMAKE}"
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$sdkmanager" --licenses > /dev/null || true
+          yes | "$sdkmanager" --install "platforms;${ANDROID_PLATFORM}" "ndk;${ANDROID_NDK}" "cmake;${ANDROID_CMAKE}" > /dev/null
 
       - uses: gradle/actions/setup-gradle@v4
         with:
