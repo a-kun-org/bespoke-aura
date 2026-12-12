@@ -1,0 +1,133 @@
+name: Build Android
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: build-android-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  ANDROID_PLATFORM: android-35
+  ANDROID_NDK: 27.2.12479018
+  ANDROID_CMAKE: 3.31.6
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    # PRs (including from forks) never see secrets, so they build with the debug key and are not distributed.
+    # push(main) and workflow_dispatch sign with the release key.
+    env:
+      SIGN_RELEASE: ${{ github.event_name != 'pull_request' }}
+      DISTRIBUTE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfreetype6-dev libfontconfig1-dev libx11-dev libxrandr-dev \
+            libxinerama-dev libxcursor-dev libasound2-dev
+
+      - name: Install Android SDK components
+        run: |
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$sdkmanager" --licenses > /dev/null || true
+          yes | "$sdkmanager" --install "platforms;${ANDROID_PLATFORM}" "ndk;${ANDROID_NDK}" "cmake;${ANDROID_CMAKE}" > /dev/null
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: wrapper
+          build-root-directory: android
+
+      - name: Restore release keystore
+        if: env.SIGN_RELEASE == 'true'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          missing=0
+          for v in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!v}" ]; then
+              echo "::error::Secret $v is not set. Release builds must be signed with the fixed key so updates install over previous builds."
+              missing=1
+            fi
+          done
+          [ "$missing" = 0 ] || exit 1
+          keystore="$RUNNER_TEMP/release.keystore"
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$keystore"
+          {
+            echo "BESPOKE_AURA_KEYSTORE=$keystore"
+            echo "BESPOKE_AURA_KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD"
+            echo "BESPOKE_AURA_KEY_ALIAS=$ANDROID_KEY_ALIAS"
+            echo "BESPOKE_AURA_KEY_PASSWORD=$ANDROID_KEY_PASSWORD"
+          } >> "$GITHUB_ENV"
+          echo "::add-mask::$ANDROID_KEYSTORE_PASSWORD"
+          echo "::add-mask::$ANDROID_KEY_PASSWORD"
+
+      - name: Build release APK
+        run: >
+          ./android/gradlew -p android assembleRelease --console=plain
+          -PversionCode=${{ github.run_number }}
+          -PversionName=0.1.${{ github.run_number }}
+
+      - name: Locate APK
+        id: apk
+        run: |
+          apk=$(ls build/android/app/outputs/apk/release/*.apk | head -n 1)
+          echo "path=$apk" >> "$GITHUB_OUTPUT"
+          echo "APK: $apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bespoke-aura-apk-${{ github.run_number }}
+          path: ${{ steps.apk.outputs.path }}
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Distribute to Firebase App Distribution
+        if: env.DISTRIBUTE == 'true'
+        env:
+          FIREBASE_APP_ID: ${{ secrets.FIREBASE_APP_ID }}
+          FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
+          APK_PATH: ${{ steps.apk.outputs.path }}
+        run: |
+          if [ -z "$FIREBASE_APP_ID" ] || [ -z "$FIREBASE_SERVICE_ACCOUNT_JSON" ]; then
+            echo "::error::Secrets FIREBASE_APP_ID and FIREBASE_SERVICE_ACCOUNT_JSON must be set to distribute."
+            exit 1
+          fi
+          cred="$RUNNER_TEMP/firebase-sa.json"
+          printf '%s' "$FIREBASE_SERVICE_ACCOUNT_JSON" > "$cred"
+          export GOOGLE_APPLICATION_CREDENTIALS="$cred"
+          # GPL: point at the exact sources of this APK (this repo and the BespokeSynth fork submodule)
+          short=$(git rev-parse --short HEAD)
+          subject=$(git log -1 --pretty=%s)
+          sub=$(git -C external/BespokeSynth rev-parse --short HEAD)
+          notes="bespoke-aura ${short}: ${subject}
+          external/BespokeSynth ${sub}
+          Source: https://github.com/${GITHUB_REPOSITORY}/tree/$(git rev-parse HEAD)"
+          notes=$(printf '%s' "$notes" | sed 's/^ *//')
+          npx -y firebase-tools@latest appdistribution:distribute "$APK_PATH" \
+            --app "$FIREBASE_APP_ID" --groups internal --release-notes "$notes"
+
+      - name: Remove credentials
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.keystore" "$RUNNER_TEMP/firebase-sa.json"
