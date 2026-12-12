@@ -6,10 +6,12 @@
 find_package(OpenXR REQUIRED CONFIG)
 
 target_sources(BespokeSynth PRIVATE
+    ${CMAKE_CURRENT_LIST_DIR}/src/CableRenderer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/Egl.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/JniGlue.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/Overlay.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/PanelRenderer.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/PointerInput.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/Shell.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/XrApp.cpp
     )
