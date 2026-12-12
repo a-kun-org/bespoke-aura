@@ -1,0 +1,116 @@
+// Wrapper around upstream Bespoke Synth's Android build (external/BespokeSynth/scripts/android).
+// Nothing is copied from the submodule: the manifest, java, res, CMakeLists.txt and resource/ are referenced in
+// place, so only the application id, version, label, signing and output locations differ from upstream.
+
+plugins {
+    id 'com.android.application'
+}
+
+def auraRoot = file('../..')
+def upstreamRoot = new File(auraRoot, 'external/BespokeSynth')
+def upstreamApp = new File(upstreamRoot, 'scripts/android/app/src/main')
+def juceModules = new File(upstreamRoot, 'libs/JUCE/modules')
+
+// keep build output out of the submodule tree
+layout.buildDirectory = new File(auraRoot, 'build/android/app')
+
+android {
+    // namespace stays the java package of the upstream sources; applicationId is ours
+    namespace 'com.ryanchallinor.bespokesynth'
+    compileSdk 35
+    ndkVersion '27.2.12479018'
+
+    defaultConfig {
+        applicationId 'com.akun.bespokeaura'
+        // 24 is the oldest version ableton link supports (getifaddrs)
+        minSdk 24
+        targetSdk 35
+        versionCode((project.findProperty('versionCode') ?: '1').toInteger())
+        versionName((project.findProperty('versionName') ?: '0.1.0').toString())
+
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+
+        externalNativeBuild {
+            cmake {
+                targets 'BespokeSynth'
+                arguments '-DANDROID_STL=c++_static',
+                          '-DBESPOKE_PUSH2_SUPPORT=ON',
+                          '-DBESPOKE_ABLETONMOVE_SUPPORT=ON',
+                          '-DBESPOKE_PSMOVE_SUPPORT=OFF'
+                // JUCE expects char to be signed, which it isn't by default on arm
+                cFlags '-fsigned-char'
+                cppFlags '-fsigned-char'
+            }
+        }
+    }
+
+    // release is signed with this key when the BESPOKE_AURA_KEYSTORE* environment variables are set (CI), so every
+    // build installs over the last one. otherwise it falls back to the debug key
+    def releaseKeystore = System.getenv('BESPOKE_AURA_KEYSTORE')
+    signingConfigs {
+        release {
+            if (releaseKeystore) {
+                storeFile file(releaseKeystore)
+                storePassword System.getenv('BESPOKE_AURA_KEYSTORE_PASSWORD')
+                keyAlias System.getenv('BESPOKE_AURA_KEY_ALIAS')
+                keyPassword System.getenv('BESPOKE_AURA_KEY_PASSWORD')
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            jniDebuggable true
+        }
+        release {
+            signingConfig releaseKeystore ? signingConfigs.release : signingConfigs.debug
+            minifyEnabled false
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path new File(upstreamRoot, 'CMakeLists.txt')
+            version '3.31.6'
+            buildStagingDirectory new File(auraRoot, 'build/android/cxx')
+        }
+    }
+
+    sourceSets {
+        main {
+            manifest.srcFile new File(upstreamApp, 'AndroidManifest.xml')
+            res.srcDirs = [new File(upstreamApp, 'res')]
+            // upstream's own java plus JUCE's java side: the Application/Activity classes. JUCE's other java classes
+            // are compiled into the native library as dex bytecode, so they don't need to be listed here
+            java.srcDirs = [
+                new File(upstreamApp, 'java'),
+                new File(juceModules, 'juce_core/native/javacore/init'),
+                new File(juceModules, 'juce_core/native/javacore/app'),
+            ]
+            assets.srcDirs = [layout.buildDirectory.dir('bespokeAssets')]
+        }
+        // overrides upstream's app_name ("bespoke") without touching the submodule
+        debug.res.srcDirs = ['src/overrides/res']
+        release.res.srcDirs = ['src/overrides/res']
+    }
+
+    packagingOptions {
+        jniLibs {
+            useLegacyPackaging false
+        }
+    }
+}
+
+// packages the resource folder as assets/resource/..., which AndroidSupport.cpp unpacks on first launch.
+// the android packager decompresses .gz assets and drops the extension, so they're renamed to .gz.keep here, and
+// AndroidSupport.cpp renames them back (same as upstream)
+def syncBespokeAssets = tasks.register('syncBespokeAssets', Sync) {
+    from new File(upstreamRoot, 'resource')
+    into layout.buildDirectory.dir('bespokeAssets/resource')
+    exclude '**/.DS_Store'
+    rename { String name -> name.endsWith('.gz') ? name + '.keep' : name }
+    inputs.property('gzSuffix', '.keep') //gradle doesn't see changes to the rename closure, so bump this if it changes
+}
+tasks.named('preBuild') { dependsOn syncBespokeAssets }

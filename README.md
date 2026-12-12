@@ -21,6 +21,9 @@ A port of Bespoke Synth to XREAL AURA (Android XR). Module panels float in space
 
 ```
 external/BespokeSynth   Bespoke Synth 本体（submodule、フォーク a-kun-org/BespokeSynth）
+android/                Android ビルド用のラッパー gradle プロジェクト（submodule のソースを参照）
+scripts/                ローカルビルド用スクリプト（build-android.cmd）
+.github/workflows/      CI（build-android.yml: ビルドと Firebase App Distribution への配信）
 docs/                   設計資料
 ```
 
@@ -31,6 +34,37 @@ docs/                   設計資料
 ```
 git clone --recurse-submodules https://github.com/a-kun-org/bespoke-aura.git
 ```
+
+## ビルド
+
+`android/` は上流 Bespoke Synth の Android ビルド（`external/BespokeSynth/scripts/android`）を包むラッパーです。Manifest・Java・リソース・`CMakeLists.txt` は submodule のものをそのまま参照し、applicationId（`com.akun.bespokeaura`）、アプリ名（Bespoke AURA）、バージョン、署名、出力先（`build/`）だけを差し替えています。
+
+必要なもの: JDK 17、Android SDK（`platforms;android-35`、`ndk;27.2.12479018`、`cmake;3.31.6`）。Windows では加えて Visual Studio 2022（C++ ツール。JUCE の juceaide がホストコンパイラを使う）、Linux では `libfreetype6-dev libfontconfig1-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libasound2-dev`。
+
+- Windows: `scriptsuild-android.cmd`（vcvars64 を通して `assembleRelease` を実行。`JAVA_HOME` / `ANDROID_HOME` 未設定なら既定値を使う）
+- Linux: `./android/gradlew -p android assembleRelease`
+
+出力は `build/android/app/outputs/apk/release/`。`-PversionCode=<整数>`（既定 1）、`-PversionName=<文字列>`（既定 0.1.0）で上書きできます。署名用の環境変数 `BESPOKE_AURA_KEYSTORE`（ファイルパス）、`BESPOKE_AURA_KEYSTORE_PASSWORD`、`BESPOKE_AURA_KEY_ALIAS`、`BESPOKE_AURA_KEY_PASSWORD` があれば release をその鍵で署名し、無ければ debug 鍵で署名します。
+
+## CI / 配信
+
+`.github/workflows/build-android.yml`（GitHub ホストランナー ubuntu-24.04）が、main への push、main 向け PR、手動実行で APK をビルドします。
+
+- 同じ ref の古い実行はキャンセルされます。versionCode は `github.run_number`、versionName は `0.1.<run_number>` です。
+- PR（fork 含む）は Secrets を使わず debug 鍵で署名し、APK を Artifacts に保存するだけです。
+- main への push と手動実行は release 鍵で署名します。main への push で鍵の Secret が無いと失敗します（署名が変わると更新インストールできないため）。
+- APK は Artifacts に 30 日間保存されます。main への push では、Firebase App Distribution の `internal` グループへ配信します。リリースノートには、GPL のソース対応として本リポジトリと submodule のコミットを入れます。
+
+必要な Secrets:
+
+| Secret | 内容 |
+| --- | --- |
+| `ANDROID_KEYSTORE_BASE64` | リリース用キーストア（base64） |
+| `ANDROID_KEYSTORE_PASSWORD` | キーストアのパスワード |
+| `ANDROID_KEY_ALIAS` | 鍵のエイリアス |
+| `ANDROID_KEY_PASSWORD` | 鍵のパスワード |
+| `FIREBASE_APP_ID` | Firebase アプリ ID |
+| `FIREBASE_SERVICE_ACCOUNT_JSON` | App Distribution 用サービスアカウントの JSON |
 
 ## ライセンス
 
