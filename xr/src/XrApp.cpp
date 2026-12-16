@@ -9,6 +9,7 @@
 #include <openxr/openxr_platform.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -100,6 +101,15 @@ struct XrAppImpl
    bool mSessionRunning{ false };
    bool mExitRequested{ false };
 
+   //focus diagnostics. the app should get FOCUSED soon after VISIBLE; if not, something else (the system home, a 2D
+   //window) has the focus, and xrSyncActions gives nothing
+   using Clock = std::chrono::steady_clock;
+   Clock::time_point mVisibleSince{};
+   bool mWaitingForFocus{ false };
+   bool mWarnedNoFocus{ false };
+   Clock::time_point mFocusedSince{};
+   Clock::time_point mLastInactiveLog{};
+
    bool mHasHandInteraction{ false };
    bool mHasHandTracking{ false };
 
@@ -125,6 +135,8 @@ struct XrAppImpl
    bool CreateActions();
    bool CreateSwapchains();
    void UpdateInput(xr::FrameInfo& info);
+   void LogInteractionProfiles(const char* why);
+   void CheckFocus();
 };
 
 namespace xr
@@ -359,6 +371,18 @@ namespace xr
                auto* changed = (XrEventDataSessionStateChanged*)&event;
                s.mState = changed->state;
                XR_LOGI("session state: %s", StateName(changed->state));
+               s.mWaitingForFocus = changed->state == XR_SESSION_STATE_VISIBLE;
+               if (s.mWaitingForFocus)
+               {
+                  s.mVisibleSince = XrAppImpl::Clock::now();
+                  s.mWarnedNoFocus = false;
+               }
+               if (changed->state == XR_SESSION_STATE_FOCUSED)
+               {
+                  s.mFocusedSince = XrAppImpl::Clock::now();
+                  s.mLastInactiveLog = s.mFocusedSince;
+                  s.LogInteractionProfiles("focused");
+               }
                switch (changed->state)
                {
                   case XR_SESSION_STATE_READY:
@@ -394,26 +418,14 @@ namespace xr
                break;
             case XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED:
             {
-               XR_LOGI("interaction profile changed");
-               for (int hand = 0; hand < 2; ++hand)
-               {
-                  XrInteractionProfileState profile{ XR_TYPE_INTERACTION_PROFILE_STATE };
-                  if (XR_SUCCEEDED(xrGetCurrentInteractionProfile(s.mSession, s.mHandPaths[hand], &profile)) && profile.interactionProfile != XR_NULL_PATH)
-                  {
-                     char name[XR_MAX_PATH_LENGTH];
-                     uint32_t len = 0;
-                     if (XR_SUCCEEDED(xrPathToString(s.mInstance, profile.interactionProfile, XR_MAX_PATH_LENGTH, &len, name)))
-                        XR_LOGI("  %s hand: %s", hand == 0 ? "left" : "right", name);
-                  }
-                  else
-                     XR_LOGI("  %s hand: no interaction profile", hand == 0 ? "left" : "right");
-               }
+               s.LogInteractionProfiles("interaction profile changed");
                break;
             }
             default:
                break;
          }
       }
+      s.CheckFocus();
    }
 
    bool XrApp::RunFrame(const PrepareFn& prepare, const RenderEyeFn& renderEye)
@@ -661,6 +673,42 @@ bool XrAppImpl::CreateActions()
    return true;
 }
 
+void XrAppImpl::LogInteractionProfiles(const char* why)
+{
+   if (mSession == XR_NULL_HANDLE)
+      return;
+   XR_LOGI("%s: current interaction profiles", why);
+   for (int hand = 0; hand < 2; ++hand)
+   {
+      XrInteractionProfileState profile{ XR_TYPE_INTERACTION_PROFILE_STATE };
+      if (XR_SUCCEEDED(xrGetCurrentInteractionProfile(mSession, mHandPaths[hand], &profile)) && profile.interactionProfile != XR_NULL_PATH)
+      {
+         char name[XR_MAX_PATH_LENGTH];
+         uint32_t len = 0;
+         if (XR_SUCCEEDED(xrPathToString(mInstance, profile.interactionProfile, XR_MAX_PATH_LENGTH, &len, name)))
+            XR_LOGI("  %s hand: %s", hand == 0 ? "left" : "right", name);
+      }
+      else
+         XR_LOGI("  %s hand: no interaction profile", hand == 0 ? "left" : "right");
+   }
+}
+
+void XrAppImpl::CheckFocus()
+{
+   if (!mWaitingForFocus || mWarnedNoFocus)
+      return;
+   if (mState != XR_SESSION_STATE_VISIBLE)
+   {
+      mWaitingForFocus = false;
+      return;
+   }
+   if (Clock::now() - mVisibleSince >= std::chrono::seconds(3))
+   {
+      mWarnedNoFocus = true;
+      XR_LOGW("session has been VISIBLE for 3s without becoming FOCUSED: something else has the focus (the system home or a 2D window of this app?). no input will arrive");
+   }
+}
+
 void XrAppImpl::UpdateInput(xr::FrameInfo& info)
 {
    if (mActionSet == XR_NULL_HANDLE || mAimSpaces[0] == XR_NULL_HANDLE || mState != XR_SESSION_STATE_FOCUSED)
@@ -673,6 +721,7 @@ void XrAppImpl::UpdateInput(xr::FrameInfo& info)
    if (XR_FAILED(xrSyncActions(mSession, &syncInfo)))
       return;
 
+   bool anyPoseActive = false;
    for (int hand = 0; hand < 2; ++hand)
    {
       xr::HandState& out = info.mHands[hand];
@@ -684,6 +733,7 @@ void XrAppImpl::UpdateInput(xr::FrameInfo& info)
       XrActionStatePose poseState{ XR_TYPE_ACTION_STATE_POSE };
       if (XR_FAILED(xrGetActionStatePose(mSession, &getInfo, &poseState)) || !poseState.isActive)
          continue;
+      anyPoseActive = true;
 
       XrSpaceLocation location{ XR_TYPE_SPACE_LOCATION };
       if (XR_FAILED(xrLocateSpace(mAimSpaces[hand], mBaseSpace, info.mDisplayTime, &location)) ||
@@ -703,5 +753,16 @@ void XrAppImpl::UpdateInput(xr::FrameInfo& info)
       XrActionStateBoolean readyState{ XR_TYPE_ACTION_STATE_BOOLEAN };
       if (XR_SUCCEEDED(xrGetActionStateBoolean(mSession, &getInfo, &readyState)) && readyState.isActive)
          out.mPinchReady = readyState.currentState != XR_FALSE;
+   }
+
+   //FOCUSED but nothing comes in: report it every 5s (hands out of view also look like this)
+   auto now = Clock::now();
+   if (anyPoseActive)
+      mLastInactiveLog = now;
+   else if (now - mLastInactiveLog >= std::chrono::seconds(5))
+   {
+      mLastInactiveLog = now;
+      XR_LOGW("FOCUSED, but the aim pose actions are inactive on both hands (no hand_interaction input)");
+      LogInteractionProfiles("inactive actions");
    }
 }
