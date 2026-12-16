@@ -3,8 +3,8 @@ name: Build Android
 on:
   push:
     branches: [main]
+  # any base branch: stacked PRs (feature -> feature) get built too
   pull_request:
-    branches: [main]
   workflow_dispatch:
 
 concurrency:
