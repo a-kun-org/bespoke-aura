@@ -74,6 +74,22 @@ void main()
       }
    }
 
+   void Overlay::AddArc(const Vec3& center, const Vec3& right, const Vec3& up, float innerRadius, float outerRadius, float startAngle, float sweep, const Color& color, int segments)
+   {
+      for (int i = 0; i < segments; ++i)
+      {
+         float a0 = startAngle + sweep * i / segments, a1 = startAngle + sweep * (i + 1) / segments;
+         Vec3 d0 = right * std::cos(a0) + up * std::sin(a0);
+         Vec3 d1 = right * std::cos(a1) + up * std::sin(a1);
+         Push(center + d0 * innerRadius, color);
+         Push(center + d0 * outerRadius, color);
+         Push(center + d1 * outerRadius, color);
+         Push(center + d0 * innerRadius, color);
+         Push(center + d1 * outerRadius, color);
+         Push(center + d1 * innerRadius, color);
+      }
+   }
+
    void Overlay::AddDisc(const Vec3& center, const Vec3& right, const Vec3& up, float radius, const Color& color, int segments)
    {
       for (int i = 0; i < segments; ++i)

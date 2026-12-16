@@ -33,6 +33,7 @@
 #include "Overlay.h"
 #include "PanelRenderer.h"
 #include "PointerInput.h"
+#include "UiLayer.h"
 #include "Wall.h"
 #include "XrApp.h"
 
@@ -45,6 +46,7 @@ namespace
    const float kWallHeightBelowHead = 0.15f; //h0: the wall's y = y0 line, below the eyes
    const float kRayLength = 3.0f; //m, when nothing is hit
    const float kCursorInset = 0.004f; //m in front of the wall
+   const float kWallMmSteps[] = { 1.0f, 1.25f, 1.5f, 1.75f, 2.0f }; //the wall's size (mm per canvas px) that the hand menu steps through
 
    using Clock = std::chrono::steady_clock;
    double SecondsSince(Clock::time_point start) { return std::chrono::duration<double>(Clock::now() - start).count(); }
@@ -61,6 +63,12 @@ namespace xr
          { XR_LOGI("pointer: %s", text.c_str()); };
          mPointer.mOnEmptyPressEnd = [](const EmptyPress& press)
          { XR_LOGI("pointer: empty-canvas press ended: held %.2f s, moved %.0f px, at canvas (%.0f, %.0f), hand %d", press.mHeldSeconds, press.mMovedPixels, press.mStartX, press.mStartY, press.mHand); };
+         mUi.mRecenter = [this]
+         { RecenterWall(); };
+         mUi.mChangeWallScale = [this](int direction)
+         { ChangeWallScale(direction); };
+         mUi.mGetWallMmPerPixel = [this]
+         { return mWall.mMetersPerPixel * 1000.0f; };
          mThread = std::thread([this]
                                { Run(); });
       }
@@ -167,7 +175,7 @@ namespace xr
             BespokeXR::ShutdownGraphics();
             return;
          }
-         if (!mPanels.Init() || !mOverlay.Init())
+         if (!mPanels.Init() || !mOverlay.Init() || !mHandOverlay.Init() || !mUi.Init())
          {
             XR_LOGE("renderer setup failed");
             mXrFailed = true;
@@ -209,7 +217,9 @@ namespace xr
 
          //GL objects go while the context is still current
          mPanels.Shutdown();
+         mUi.Shutdown();
          mOverlay.Shutdown();
+         mHandOverlay.Shutdown();
          mXr.Destroy();
          BespokeXR::ShutdownGraphics();
          egl.Destroy();
@@ -224,11 +234,13 @@ namespace xr
             XR_LOGI("first frame (%s display, %s)", mXr.IsAdditive() ? "additive" : "opaque", mXr.IsLocalFloor() ? "LOCAL_FLOOR" : "LOCAL");
          }
 
+         bool panelsUpdated = false;
          if (BespokeXR::IsLayoutReady())
          {
             PanelRenderer::Stats stats;
             if (mPanels.Update(kPanelPixelScale, stats))
             {
+               panelsUpdated = true;
                mStats = stats;
                if (!mLoggedLayout)
                {
@@ -238,14 +250,93 @@ namespace xr
             }
          }
 
+         if (info.mHeadValid)
+         {
+            mHeadPos = info.mHeadPos;
+            mHeadForward = Normalize(Rotate(info.mHeadRot, Vec3(0, 0, -1)));
+            mHeadKnown = true;
+         }
          if (!mWallReady && info.mHeadValid && mPanels.HasModules())
+         {
             InitialiseWall(info);
+            mLayoutSerial = BespokeXR::GetLayoutSerial();
+         }
          if (mWallReady)
+         {
+            //a patch was loaded (or cleared): the wall goes to its middle
+            int serial = BespokeXR::GetLayoutSerial();
+            if (serial != mLayoutSerial)
+            {
+               mLayoutSerial = serial;
+               mCenterOnNextLayout = true;
+            }
+            if (mCenterOnNextLayout && panelsUpdated && mPanels.HasModules())
+            {
+               mCenterOnNextLayout = false;
+               CenterWallOnContent();
+            }
             mPanels.BuildMesh(mWall);
+         }
 
          UpdateHands(info);
+         mUi.RenderTextures();
          ++mFrameCount;
          LogStats();
+      }
+
+      //the wall in front of where the head is looking now: the canvas' middle straight ahead, the height to match
+      void RecenterWall()
+      {
+         if (!mHeadKnown || !mWallReady)
+            return;
+         float x, y, width, height;
+         if (!mPanels.GetBounds(x, y, width, height))
+            return;
+         mWall.mCenterX = x + width * 0.5f;
+         mWall.mCenterY = y + height * 0.5f;
+         mWall.mYaw = YawOf(mHeadForward);
+         mWall.mHeight0 = mHeadPos.y - kWallHeightBelowHead;
+         XR_LOGI("recentered: yaw %.0f deg, canvas centre (%.0f, %.0f), h0 %.3f", mWall.mYaw * 180.0f / kPi, mWall.mCenterX, mWall.mCenterY, mWall.mHeight0);
+      }
+
+      //a new patch is in: its middle goes where the old one's was (the direction and height stay)
+      void CenterWallOnContent()
+      {
+         float x, y, width, height;
+         if (!mPanels.GetBounds(x, y, width, height))
+            return;
+         mWall.mCenterX = x + width * 0.5f;
+         mWall.mCenterY = y + height * 0.5f;
+         XR_LOGI("wall centred on the new patch: bounds (%.0f, %.0f) %.0f x %.0f, centre (%.0f, %.0f)", x, y, width, height, mWall.mCenterX, mWall.mCenterY);
+      }
+
+      //the wall's mm per px one step up or down. what the head looks at stays where it is
+      void ChangeWallScale(int direction)
+      {
+         float currentMm = mWall.mMetersPerPixel * 1000.0f;
+         int index = 0;
+         for (int i = 0; i < (int)(sizeof(kWallMmSteps) / sizeof(kWallMmSteps[0])); ++i)
+         {
+            if (std::fabs(kWallMmSteps[i] - currentMm) < std::fabs(kWallMmSteps[index] - currentMm))
+               index = i;
+         }
+         int last = (int)(sizeof(kWallMmSteps) / sizeof(kWallMmSteps[0])) - 1;
+         int next = std::clamp(index + direction, 0, last);
+         if (next == index && std::fabs(kWallMmSteps[index] - currentMm) < 1e-3f)
+            return;
+
+         float oldScale = mWall.mMetersPerPixel;
+         float newScale = kWallMmSteps[next] * 0.001f;
+         float gazeX = mWall.mCenterX, gazeY = mWall.mCenterY;
+         float t;
+         Vec3 hit;
+         if (mHeadKnown)
+            mWall.Raycast(mHeadPos, mHeadForward, t, hit, gazeX, gazeY);
+         //keep the canvas point under the gaze at the same place in the world
+         mWall.mCenterX = gazeX - (gazeX - mWall.mCenterX) * oldScale / newScale;
+         mWall.mCenterY = gazeY - (gazeY - mWall.mCenterY) * oldScale / newScale;
+         mWall.mMetersPerPixel = newScale;
+         XR_LOGI("wall size: %.2f mm/px", kWallMmSteps[next]);
       }
 
       //where the wall goes: the middle of all modules in front of the user, a bit below the eyes
@@ -310,9 +401,35 @@ namespace xr
             sample.mPos = mHandPos[hand];
          }
 
+         double seconds = std::chrono::duration<double>(now.time_since_epoch()).count();
+
+         //the fixed panels (bar, hand menu, menus) are in front of the wall: they get the hands first. a hand that points at
+         //a panel doesn't point at the wall, and a pinch that starts on a panel is the panel's until it is let go
+         UiHandSample uiHands[2];
+         for (int hand = 0; hand < 2; ++hand)
+         {
+            uiHands[hand].mTracked = info.mHands[hand].mActive;
+            uiHands[hand].mPointerBusy = mPointer.ActiveHand() == hand && mPointer.Mode() != PointerMode::Idle;
+            uiHands[hand].mOrigin = mHandPos[hand];
+            uiHands[hand].mDir = mHandDir[hand];
+            uiHands[hand].mPinch = info.mHands[hand].mPinch;
+            uiHands[hand].mReady = info.mHands[hand].mPinchReady;
+         }
+         mUi.Update(seconds, dt, info, uiHands, mUiResults);
+         for (int hand = 0; hand < 2; ++hand)
+         {
+            if (mUiResults[hand].mOwnsPress)
+               samples[hand] = HandSample(); //not there, as far as the wall is concerned
+            else if (mUiResults[hand].mCoversWall)
+               samples[hand].mHit = false;
+         }
+
          //pinch -> clicks, value drags, ...; the layout has to be in (before that there's nothing to hit)
          if (mWallReady && BespokeXR::IsLayoutReady())
-            mPointer.Update(std::chrono::duration<double>(now.time_since_epoch()).count(), samples);
+         {
+            mPointer.Update(seconds, samples);
+            mUi.UpdateLongPress(seconds, mPointer.GetEmptyPress(), mWall);
+         }
          for (int hand = 0; hand < 2; ++hand)
          {
             mSamples[hand] = samples[hand];
@@ -371,10 +488,16 @@ namespace xr
          mOverlay.Clear();
          if (mWallReady)
             mCables.Build(mOverlay, mPanels.GetCables(), mWall, view.mPos);
+         mOverlay.Draw(viewProjection);
+
+         //the fixed panels and menus are in front of the wall and its cables (drawn later, no depth), the rays and cursors on top of everything
+         mUi.Draw(viewProjection);
+
+         mHandOverlay.Clear();
          for (int hand = 0; hand < 2; ++hand)
             if (mHandActive[hand])
                AddHandOverlay(hand, view.mPos);
-         mOverlay.Draw(viewProjection);
+         mHandOverlay.Draw(viewProjection);
 
          glDisable(GL_BLEND);
          glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -383,6 +506,30 @@ namespace xr
 
       void AddHandOverlay(int hand, const Vec3& eyePos)
       {
+         Overlay& overlay = mHandOverlay;
+         const UiHandResult& ui = mUiResults[hand];
+         if (ui.mHasCursor)
+         {
+            //pointing at one of the shell's panels
+            Color base = hand == 0 ? Color{ 0.25f, 0.85f, 1.0f, 1.0f } : Color{ 1.0f, 0.65f, 0.2f, 1.0f };
+            Color color = ui.mPressed ? Color{ 1.0f, 1.0f, 1.0f, 1.0f } : base;
+            Vec3 normal = Cross(ui.mRight, ui.mUp);
+            Vec3 end = ui.mPoint + normal * 0.003f;
+            Vec3 origin = mHandPos[hand];
+            Vec3 mid = origin + (end - origin) * 0.3f;
+            Color c0 = color, c1 = color, c2 = color;
+            c0.a = 0.0f;
+            c1.a = 0.25f;
+            c2.a = ui.mPressed ? 0.9f : 0.6f;
+            overlay.AddRibbon(origin, mid, 0.0025f, c0, c1, eyePos);
+            overlay.AddRibbon(mid, end, 0.0025f, c1, c2, eyePos);
+            float radius = ui.mPressed ? 0.006f : 0.009f;
+            color.a = 0.9f;
+            overlay.AddRing(end, ui.mRight, ui.mUp, radius - 0.0025f, radius, color);
+            overlay.AddDisc(end, ui.mRight, ui.mUp, 0.003f, color);
+            return;
+         }
+
          CursorView cursor = mPointer.GetCursor(hand, mSamples[hand]);
          bool pinching = mPointer.ActiveHand() == hand && mPointer.Mode() != PointerMode::Idle;
          //left cyan, right orange; white while pressed, green for a value drag, dim amber on empty canvas
@@ -430,8 +577,8 @@ namespace xr
          c0.a = 0.0f; //fades in from the hand
          c1.a = 0.25f;
          c2.a = pinching ? 0.9f : 0.6f;
-         mOverlay.AddRibbon(origin, mid, 0.0025f, c0, c1, eyePos);
-         mOverlay.AddRibbon(mid, end, 0.0025f, c1, c2, eyePos);
+         overlay.AddRibbon(origin, mid, 0.0025f, c0, c1, eyePos);
+         overlay.AddRibbon(mid, end, 0.0025f, c1, c2, eyePos);
 
          if (hasEnd)
          {
@@ -460,23 +607,29 @@ namespace xr
             }
             Color dot = color;
             dot.a = alpha;
-            mOverlay.AddRing(end, right, up, radius - 0.003f, radius, dot);
+            overlay.AddRing(end, right, up, radius - 0.003f, radius, dot);
             if (cursor.mStyle != CursorView::Style::EmptyHold)
-               mOverlay.AddDisc(end, right, up, 0.0035f, dot);
+               overlay.AddDisc(end, right, up, 0.0035f, dot);
+            else if (!mUi.LongPressCancelled() && mUi.LongPressProgress() > 0.0f)
+            {
+               //the ring fills clockwise from the top: at the end of it the menu opens
+               Color progress = Color{ 1.0f, 0.85f, 0.3f, 0.95f };
+               overlay.AddArc(end, right, up, radius + 0.004f, radius + 0.009f, kPi * 0.5f, -2.0f * kPi * mUi.LongPressProgress(), progress, 40);
+            }
 
             if (cursor.mStyle == CursorView::Style::ValueDrag)
             {
                //an arrow up and one down: this is moved up and down. the bar beside it shows the value
                Vec3 above = end + up * (radius + 0.012f);
                Vec3 below = end - up * (radius + 0.012f);
-               mOverlay.AddDisc(above, up, right * -1.0f, 0.008f, dot, 3); //triangle pointing up
-               mOverlay.AddDisc(below, up * -1.0f, right, 0.008f, dot, 3); //pointing down
+               overlay.AddDisc(above, up, right * -1.0f, 0.008f, dot, 3); //triangle pointing up
+               overlay.AddDisc(below, up * -1.0f, right, 0.008f, dot, 3); //pointing down
                float barHeight = 0.06f;
                Vec3 barBottom = end + right * (radius + 0.012f) - up * (barHeight * 0.5f);
                Color dim = dot;
                dim.a = 0.35f;
-               mOverlay.AddRibbon(barBottom, barBottom + up * barHeight, 0.003f, dim, dim, eyePos);
-               mOverlay.AddRibbon(barBottom, barBottom + up * (barHeight * std::clamp(cursor.mValue, 0.0f, 1.0f)), 0.005f, dot, dot, eyePos);
+               overlay.AddRibbon(barBottom, barBottom + up * barHeight, 0.003f, dim, dim, eyePos);
+               overlay.AddRibbon(barBottom, barBottom + up * (barHeight * std::clamp(cursor.mValue, 0.0f, 1.0f)), 0.005f, dot, dot, eyePos);
             }
          }
       }
@@ -489,6 +642,9 @@ namespace xr
       PanelRenderer mPanels;
       CableRenderer mCables;
       Overlay mOverlay;
+      Overlay mHandOverlay;
+      UiLayer mUi;
+      UiHandResult mUiResults[2];
       EngineSink mSink;
       PointerInput mPointer{ mSink };
       AimFilter mAimFilters[2];
@@ -498,6 +654,11 @@ namespace xr
       Wall mWall;
       bool mWallReady{ false };
       bool mLoggedLayout{ false };
+      int mLayoutSerial{ 0 };
+      bool mCenterOnNextLayout{ false };
+      bool mHeadKnown{ false };
+      Vec3 mHeadPos;
+      Vec3 mHeadForward;
 
       bool mHandActive[2]{ false, false };
       Vec3 mHandPos[2];

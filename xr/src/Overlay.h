@@ -25,6 +25,8 @@ namespace xr
       void AddRibbon(const Vec3& a, const Vec3& b, float width, const Color& colorA, const Color& colorB, const Vec3& eye);
       //a ring (inner and outer radius) or a disc in the plane spanned by right and up, around center
       void AddRing(const Vec3& center, const Vec3& right, const Vec3& up, float innerRadius, float outerRadius, const Color& color, int segments = 32);
+      //part of a ring: from startAngle (0 along right, towards up) by sweep radians
+      void AddArc(const Vec3& center, const Vec3& right, const Vec3& up, float innerRadius, float outerRadius, float startAngle, float sweep, const Color& color, int segments = 32);
       void AddDisc(const Vec3& center, const Vec3& right, const Vec3& up, float radius, const Color& color, int segments = 24);
 
       void Draw(const Mat4& viewProjection);
