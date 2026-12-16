@@ -40,6 +40,7 @@ void main()
       const int kMaxTextureSize = 4096; //texels, either side
       const float kSegmentAngle = 4.0f * kPi / 180.0f; //about how much of the circle one strip segment covers
       const int kMaxSegments = 32;
+      const float kModalInset = 0.02f; //m: modals and popups float this much in front of the wall
    }
 
    bool PanelRenderer::Init()
@@ -121,9 +122,7 @@ void main()
          return false;
 
       TheSynth->GetXRModules(mModuleInfos);
-      TheSynth->GetXRCables(mCableInfos);
       stats.mModules = (int)mModuleInfos.size();
-      stats.mCables = (int)mCableInfos.size();
 
       for (auto& entry : mPanels)
          entry.second.mSeen = false;
@@ -140,6 +139,7 @@ void main()
       {
          Panel& panel = mPanels[info.mModule];
          panel.mSeen = true;
+         panel.mIsModal = info.mIsModal;
          mOrder.push_back(info.mModule);
          panel.mX = info.mRect.x;
          panel.mY = info.mRect.y;
@@ -173,6 +173,10 @@ void main()
          nvgEndFrame(gNanoVG);
       }
       glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+      //after the modules were drawn: drawing updates where the cable sources are, and the cable ends follow them
+      TheSynth->GetXRCables(mCableInfos);
+      stats.mCables = (int)mCableInfos.size();
 
       TheSynth->XREndFrame(); //PostRender, and the lock
 
@@ -228,8 +232,9 @@ void main()
          {
             float f = (float)i / segments;
             float canvasX = panel.mX + panel.mW * f;
-            Vec3 top = wall.CanvasToWorld(canvasX, panel.mY);
-            Vec3 bottom = wall.CanvasToWorld(canvasX, panel.mY + panel.mH);
+            float inset = panel.mIsModal ? kModalInset : 0.0f;
+            Vec3 top = wall.CanvasToWorld(canvasX, panel.mY, inset);
+            Vec3 bottom = wall.CanvasToWorld(canvasX, panel.mY + panel.mH, inset);
             const float top5[5] = { top.x, top.y, top.z, f * uMax, 1.0f };
             const float bottom5[5] = { bottom.x, bottom.y, bottom.z, f * uMax, vBottom };
             mVertices.insert(mVertices.end(), top5, top5 + 5);

@@ -32,6 +32,8 @@ namespace xr
       bool Update(float pixelScale, Stats& stats);
 
       bool HasModules() const { return !mOrder.empty(); }
+      //the engine's cables, from the same frame as the panels (canvas coordinates)
+      const std::vector<BespokeXR::CableInfo>& GetCables() const { return mCableInfos; }
       //the canvas rectangle around all panels. false if there are none
       bool GetBounds(float& x, float& y, float& width, float& height) const;
 
@@ -50,6 +52,7 @@ namespace xr
          float mScale{ 1 }; //texels per canvas pixel
          float mX{ 0 }, mY{ 0 }, mW{ 0 }, mH{ 0 }; //canvas rect
          bool mSeen{ false };
+         bool mIsModal{ false }; //floats in front of the others
          int mFirstVertex{ 0 };
          int mVertexCount{ 0 };
       };
