@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- XR additions, merged over upstream Bespoke's manifest (external/BespokeSynth/scripts/android/app/src/main) -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- hand tracking is a runtime permission (the app asks for it at startup, see xr/src/JniGlue.cpp) -->
+    <uses-permission android:name="android.permission.HAND_TRACKING" />
+
+    <!-- Android XR with an OpenXR runtime. no version: any will do -->
+    <uses-feature android:name="android.software.xr.api.openxr" android:required="true" />
+
+    <!-- upstream's activity is sensorLandscape, which makes the packager require a landscape screen, and AURA isn't
+         necessarily one that says it has one -->
+    <uses-feature android:name="android.hardware.screen.landscape" android:required="false" tools:node="replace" />
+    <uses-feature android:name="android.hardware.screen.portrait" android:required="false" tools:node="replace" />
+
+    <application>
+        <!-- without this the Android XR OpenXR runtime (libopenxr.google.so) can't be loaded into the app's
+             namespace. not required, so the app still installs elsewhere -->
+        <uses-native-library android:name="libopenxr.google.so" android:required="false" />
+
+        <activity
+            android:name="com.ryanchallinor.bespokesynth.BespokeActivity"
+            tools:node="merge">
+            <!-- start in Full Space as the only app, drawing with OpenXR (no 2D window) -->
+            <property
+                android:name="android.window.PROPERTY_XR_ACTIVITY_START_MODE"
+                android:value="XR_ACTIVITY_START_MODE_FULL_SPACE_UNMANAGED" />
+        </activity>
+    </application>
+</manifest>

@@ -21,7 +21,8 @@ A port of Bespoke Synth to XREAL AURA (Android XR). Module panels float in space
 
 ```
 external/BespokeSynth   Bespoke Synth 本体（submodule、フォーク a-kun-org/BespokeSynth）
-android/                Android ビルド用のラッパー gradle プロジェクト（submodule のソースを参照）
+android/                Android ビルド用のラッパー gradle プロジェクト（submodule のソースを参照）。android/app/src/xr に XR 用のマニフェスト追加分
+xr/                     XR シェル（C++17）。OpenXR セッション、EGL/GLES3、モジュールのパネル描画、ハンドレイ。フォークの BESPOKE_XR ビルドに取り込まれる
 scripts/                ローカルビルド用スクリプト（build-android.cmd）
 .github/workflows/      CI（build-android.yml: ビルドと Firebase App Distribution への配信）
 docs/                   設計資料

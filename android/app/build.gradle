@@ -10,6 +10,8 @@ def auraRoot = file('../..')
 def upstreamRoot = new File(auraRoot, 'external/BespokeSynth')
 def upstreamApp = new File(upstreamRoot, 'scripts/android/app/src/main')
 def juceModules = new File(upstreamRoot, 'libs/JUCE/modules')
+// the XR shell (C++, compiled into the engine's native library, see xr/CMakeLists.txt)
+def xrShellDir = new File(auraRoot, 'xr').absolutePath.replace('\\', '/')
 
 // keep build output out of the submodule tree
 layout.buildDirectory = new File(auraRoot, 'build/android/app')
@@ -38,7 +40,9 @@ android {
                 arguments '-DANDROID_STL=c++_static',
                           '-DBESPOKE_PUSH2_SUPPORT=ON',
                           '-DBESPOKE_ABLETONMOVE_SUPPORT=ON',
-                          '-DBESPOKE_PSMOVE_SUPPORT=OFF'
+                          '-DBESPOKE_PSMOVE_SUPPORT=OFF',
+                          '-DBESPOKE_XR=ON',
+                          "-DBESPOKE_EXTRA_SOURCE_DIR=${xrShellDir}".toString()
                 // JUCE expects char to be signed, which it isn't by default on arm
                 cFlags '-fsigned-char'
                 cppFlags '-fsigned-char'
@@ -58,6 +62,11 @@ android {
                 keyPassword System.getenv('BESPOKE_AURA_KEY_PASSWORD')
             }
         }
+    }
+
+    // OpenXR loader and headers come as a prefab package (find_package(OpenXR) in xr/CMakeLists.txt)
+    buildFeatures {
+        prefab true
     }
 
     buildTypes {
@@ -94,6 +103,10 @@ android {
         // overrides upstream's app_name ("bespoke") without touching the submodule
         debug.res.srcDirs = ['src/overrides/res']
         release.res.srcDirs = ['src/overrides/res']
+        // XR additions to upstream's manifest (permissions, features, OpenXR runtime library, Full Space start mode),
+        // merged over it by the manifest merger
+        debug.manifest.srcFile 'src/xr/AndroidManifest.xml'
+        release.manifest.srcFile 'src/xr/AndroidManifest.xml'
     }
 
     packagingOptions {
@@ -101,6 +114,11 @@ android {
             useLegacyPackaging false
         }
     }
+}
+
+dependencies {
+    // OpenXR loader (libopenxr_loader.so) and headers, from Khronos. Apache-2.0
+    implementation 'org.khronos.openxr:openxr_loader_for_android:1.1.65'
 }
 
 // packages the resource folder as assets/resource/..., which AndroidSupport.cpp unpacks on first launch.
