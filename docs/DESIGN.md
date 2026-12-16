@@ -145,3 +145,7 @@ C++ のみで構成する。Bespoke の各モジュールが自分を描く処�
 - NanoVG のコンテキストとフォントはスレッド・GL コンテキストに紐づく。XR の描画スレッドで作り直す。
 - モジュール数が多いと FBO 描画が重い。見えていない・変化のないパネルは再描画しない、解像度を距離で落とす等で対処する。
 - AURA は装着を検知しないと数秒でスリープし、XR セッションが進まない。実機確認はグラスを掛けた状態で行う。
+- セッションが VISIBLE のまま FOCUSED にならない（2026-12-13 の実機で確認）。`xrSyncActions` は FOCUSED でしか動かないので、ハンド入力（`hand_interaction_ext` の aim pose・pinch）が全く入らず、システムホーム（`SysUiHomeActivity`）が前面に残った。`dumpsys window` では、アクティビティ本体の BASE_APPLICATION のほかに、JUCE の MainWindow（デスクトップウィンドウ、1363x892 の APPLICATION）がもう 1 枚あった。2D ウィンドウを持たない OpenXR アプリ（ALVR、Unity）は同じ端末で FOCUSED になる。仮説は「Full Space unmanaged のアプリに入力を受ける 2D ウィンドウがあるせいで、システムがフォーカスとホームの扱いを誤る」。
+  - 対処: XR ビルドでは MainWindow をデスクトップに載せず表示もしない（`DocumentWindow` を `addToDesktop=false` で作り、`setVisible`・`MakeFullScreen` をしない。コンテンツコンポーネントを所有するだけ）。エンジン（タイマー、音声、メッセージスレッド）はウィンドウのピアに依存しない。アクティビティ本体のウィンドウは、テーマ（透明・NoDisplay 系）が Full Space 起動を壊すおそれがあるので触っていない。
+  - 診断: VISIBLE のまま 3 秒 FOCUSED にならなければ警告を 1 回、FOCUSED になったら左右の現在のインタラクションプロファイル、FOCUSED なのに aim pose が両手とも inactive なら 5 秒ごとに警告（logcat のタグ `bespoke-xr`）。
+  - 状態: 実機未確認。まだ FOCUSED にならなければ、アクティビティ本体のウィンドウ（非フォーカス化など）を次に疑う。
